@@ -1,0 +1,27 @@
+{
+  "explicit_tx_notes": {
+    "tx_citi_2025-02-14_3153.13": "Living Room Sofas (Costco)",
+    "tx_citi_2025-02-20_136.00": "Tasmania Vacation Home Reservation",
+    "tx_wf_2025-02-10_163.69": "Austin Rental Garage Repair",
+    "tx_bofa_2025-02-05_40000.00": "Taylor Townhome Deposit 1 (Cinqro BofA -> Siva BofA)",
+    "tx_bofa_2025-02-06_39350.00": "Taylor Townhome Deposit Payment to Title Escrow",
+    "tx_test_99": "Custom Dinner with Friends"
+  },
+  "custom_keyword_rules": [
+    {
+      "pattern": "COSTCO.*SOFA",
+      "note": "Furniture & Living Room",
+      "entity": "Household"
+    },
+    {
+      "pattern": "TASMANIA",
+      "note": "Tasmania Family Vacation",
+      "entity": "Travel"
+    },
+    {
+      "pattern": "AUSTIN GARAGE",
+      "note": "Austin Rental Repair",
+      "entity": "Rental - Austin"
+    }
+  ]
+}

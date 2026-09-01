@@ -1,0 +1,8 @@
+Description,,Summary
+Beginning balance as of 08/01/2026,,"$50,000.00"
+Ending balance as of 08/31/2026,,"$50,015.00"
+
+Date,Description,Amount,Running Bal.
+08/01/2026,"Beginning balance as of 08/01/2026",,"50,000.00"
+08/15/2026,"ONLINE BANKING TRANSFER FROM CHK 8035",5000.00,"55,000.00"
+08/31/2026,"Interest Earned",15.00,"55,015.00"
