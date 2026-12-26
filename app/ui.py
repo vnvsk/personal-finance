@@ -96,7 +96,7 @@ with st.sidebar:
     if st.button("🔄 Recalculate & Export Master Excel", use_container_width=True):
         master_file = Path("exports/Master_Consolidated_Financial_Tally.xlsx")
         TallyEngine.generate_master_excel_workbook(transactions, master_file)
-        st.success(f"Workbook updated with 18 sheets! Saved to `{master_file.name}`")
+        st.success(f"Workbook updated with 20 sheets! Saved to `{master_file.name}`")
 
     st.markdown("---")
     st.subheader("💬 Ask Financial Assistant")
@@ -189,7 +189,7 @@ with st.container():
     st.markdown("##### 🔍 Global Period Filters")
     f_col1, f_col2, f_col3 = st.columns([2, 3, 3])
 
-    # Date defaults: "All Years" and "All Months" by default to show complete financial history
+    # Date defaults: current calendar year and all months
     now = datetime.now()
     current_year_str = str(now.year)
 
@@ -198,7 +198,7 @@ with st.container():
     if not unique_years:
         unique_years = [current_year_str]
     year_options = ["All Years"] + unique_years
-    default_year_idx = 0
+    default_year_idx = year_options.index(current_year_str) if current_year_str in year_options else 0
 
     with f_col1:
         selected_year = st.selectbox("📆 Year", options=year_options, index=default_year_idx)
@@ -364,6 +364,28 @@ with tab_realestate:
 with tab_recon:
     st.subheader("📑 Statement-Wise Debits & Credits (Manual Physical Copy Reconciler)")
     st.markdown("Use this section to **manually validate each physical paper / PDF statement** against the database. For each period and account, verify that **Total Credits (Deposits)** and **Total Debits (Withdrawals/Spend)** match your bank copy down to the penny.")
+
+    # --- ACCOUNT STATEMENT RECENCY & LAST LOADED MONTH IDENTIFIER ---
+    recency_data = PortfolioEngine.get_account_statement_recency(transactions)
+    df_recency = pd.DataFrame([{
+        "Account / Card": r["Account / Card"],
+        "Owner": r["Owner"],
+        "Institution": r["Institution"],
+        "Last Loaded Month": r["Last Loaded Month"],
+        "Last Loaded Period": r["Last Loaded Period"],
+        "Latest Transaction Date": r["Latest Transaction Date"],
+        "Last Statement File": r["Last Statement File"],
+        "Total Months": r["Total Months Covered"],
+        "History Span": r["History Span"],
+        "Total Txs": r["Total Transactions"],
+        "Status": r["Status"]
+    } for r in recency_data])
+
+    with st.expander("📌 **Account Statement Status: Last Loaded Month for Each Account**", expanded=True):
+        st.markdown("Overview of the **most recent statement month loaded** for each household bank account and credit card:")
+        st.dataframe(df_recency, use_container_width=True, height=min(450, (len(df_recency) + 1) * 35 + 35))
+
+    st.markdown("---")
 
     all_recon_data = PortfolioEngine.get_statement_wise_reconciliation_ledger(transactions)
 

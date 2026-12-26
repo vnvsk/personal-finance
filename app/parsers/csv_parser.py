@@ -73,9 +73,14 @@ class CSVStatementParser:
             # Check for Amex signature
             if any("appears on your statement as" in c or "extended details" in c for c in row_lower):
                 return CardInstitution.AMEX, row, i
-            # Check for Discover signature
+            # Check for Discover signature (classic or transaction_download.csv)
             if "trans. date" in row_lower or "post date" in row_lower:
                 return CardInstitution.DISCOVER, row, i
+            if "transaction date" in row_lower and "posted date" in row_lower and "card no." in row_lower:
+                return CardInstitution.DISCOVER, row, i
+            # Check for Wells Fargo Credit Card Year-End report signature
+            if "master category" in row_lower and "payment method" in row_lower and "payee" in row_lower:
+                return CardInstitution.WELLS_FARGO, row, i
             # Check for Citi signature
             if "debit" in row_lower and "credit" in row_lower and any("date" in c for c in row_lower):
                 if detected_inst == CardInstitution.OTHER:
@@ -103,16 +108,25 @@ class CSVStatementParser:
     def parse(file_path: Path, forced_institution: Optional[CardInstitution] = None) -> List[Dict[str, Any]]:
         """Parses a CSV statement file into a standardized list of raw transaction dicts."""
         content = file_path.read_text(encoding="utf-8-sig", errors="replace")
-        lines = [line.strip() for line in content.splitlines() if line.strip()]
-        if not lines:
+        if not content.strip():
             return []
 
         inst, headers, header_idx = CSVStatementParser.detect_institution_and_headers(file_path)
         if forced_institution:
             inst = forced_institution
 
+        # Use full CSV reader so multiline quoted fields (e.g. Amex Extended Details) are parsed cleanly
+        all_rows = [row for row in csv.reader(io.StringIO(content)) if row and any(c.strip() for c in row)]
+        if not all_rows:
+            return []
+
         # Map column positions
         headers_lower = [h.strip().lower() for h in headers]
+        is_wf_year_end = (
+            inst == CardInstitution.WELLS_FARGO
+            and "master category" in headers_lower
+            and "payment method" in headers_lower
+        )
         
         date_col = -1
         desc_col = -1
@@ -138,7 +152,7 @@ class CSVStatementParser:
                 category_col = idx
 
         # Detect if first row is already a transaction (headerless file)
-        first_row_cells = list(csv.reader([lines[0]]))[0] if lines else []
+        first_row_cells = all_rows[0] if all_rows else []
         is_first_row_data = bool(first_row_cells and _parse_date(first_row_cells[0]) is not None)
         
         is_wf_headerless = (
@@ -151,14 +165,7 @@ class CSVStatementParser:
         start_line = 0 if is_first_row_data else (header_idx + 1)
         occ_map = {}
 
-        for line_num, line in enumerate(lines[start_line:], start=start_line + 1):
-            if not line:
-                continue
-            try:
-                row = list(csv.reader([line]))[0]
-            except Exception:
-                continue
-            
+        for row in all_rows[start_line:]:
             if not row or len(row) < 2:
                 continue
 
@@ -211,8 +218,9 @@ class CSVStatementParser:
                         amount_val = -abs(credit_amt)  # Payment / Refund / Credit (negative)
                 elif amount_col >= 0 and amount_col < len(row):
                     raw_amt = _clean_amount(row[amount_col])
-                    if inst == CardInstitution.WELLS_FARGO:
-                        # In Wells Fargo credit card exports, negative is charge, positive is payment/credit
+                    if inst == CardInstitution.WELLS_FARGO and not is_wf_year_end:
+                        # In standard Wells Fargo credit card exports, negative is charge, positive is payment/credit
+                        # Year-End CSV reports use positive for charges and negative for credits/returns.
                         amount_val = abs(raw_amt) if raw_amt < 0 else -abs(raw_amt)
                     else:
                         amount_val = raw_amt

@@ -519,6 +519,7 @@ class TallyEngine:
         output_file.parent.mkdir(parents=True, exist_ok=True)
 
         df = pd.DataFrame([{
+            "Year": t.date[:4] if t.date and len(t.date) >= 4 else "",
             "Date": t.date,
             "Month": t.date[:7],
             "Institution": t.institution.value,
@@ -532,6 +533,37 @@ class TallyEngine:
             "Original Description": t.description,
             "Source File": t.details.get("source_file", "")
         } for t in all_transactions])
+
+        def _extract_year(val: Any, fallback: str = "All Years") -> str:
+            s = str(val or "").strip()
+            m = re.search(r"(20\d{2})", s)
+            return m.group(1) if m else fallback
+
+        def _with_year_col(frame: pd.DataFrame, source_cols: Optional[List[str]] = None, fallback: str = "All Years") -> pd.DataFrame:
+            """Prepends a dedicated 'Year' column derived from the first matching date/period column."""
+            if frame is None or frame.empty:
+                return pd.DataFrame(columns=["Year"])
+            out = frame.copy()
+            if "Year" in out.columns:
+                cols = ["Year"] + [c for c in out.columns if c != "Year"]
+                return out[cols]
+            candidates = source_cols or [
+                "Date", "Month", "Period", "Period (Month)",
+                "Card Date", "Bank Date", "Last Loaded Month",
+                "Latest Transaction Date", "Processed At", "Statement ID",
+                "Source Statement File",
+            ]
+            year_vals = None
+            for col in candidates:
+                if col in out.columns:
+                    derived = out[col].apply(lambda v: _extract_year(v, fallback=""))
+                    if (derived != "").any():
+                        year_vals = derived.replace("", fallback)
+                        break
+            if year_vals is None:
+                year_vals = fallback
+            out.insert(0, "Year", year_vals)
+            return out
 
         sum_all = TallyEngine.generate_summary(all_transactions, period_label="All Time")
         sum_2026 = TallyEngine.generate_summary([t for t in all_transactions if t.date.startswith("2026")], period_label="Year 2026")
@@ -556,59 +588,61 @@ class TallyEngine:
         with pd.ExcelWriter(output_file, engine="openpyxl") as writer:
             # 1. Executive Summary & Cash Flow
             kpi_rows = [
-                {"Period": "All Time (2024-2026)", "Gross Spend ($)": sum_all.gross_merchant_spend, "Returns / Refunds ($)": -sum_all.total_returns, "Net Card Spend ($)": sum_all.net_merchant_spend, "Bank Direct Spends ($)": sum_all.total_bank_direct_spends, "Total Bank Deposits ($)": sum_all.total_bank_deposits, "Card Payments ($)": sum_all.total_card_payments, "Fees ($)": sum_all.total_fees_interest},
-                {"Period": "Year 2026 (YTD)", "Gross Spend ($)": sum_2026.gross_merchant_spend, "Returns / Refunds ($)": -sum_2026.total_returns, "Net Card Spend ($)": sum_2026.net_merchant_spend, "Bank Direct Spends ($)": sum_2026.total_bank_direct_spends, "Total Bank Deposits ($)": sum_2026.total_bank_deposits, "Card Payments ($)": sum_2026.total_card_payments, "Fees ($)": sum_2026.total_fees_interest},
-                {"Period": "Year 2025", "Gross Spend ($)": sum_2025.gross_merchant_spend, "Returns / Refunds ($)": -sum_2025.total_returns, "Net Card Spend ($)": sum_2025.net_merchant_spend, "Bank Direct Spends ($)": sum_2025.total_bank_direct_spends, "Total Bank Deposits ($)": sum_2025.total_bank_deposits, "Card Payments ($)": sum_2025.total_card_payments, "Fees ($)": sum_2025.total_fees_interest},
+                {"Year": "All Years", "Period": "All Time (2024-2026)", "Gross Spend ($)": sum_all.gross_merchant_spend, "Returns / Refunds ($)": -sum_all.total_returns, "Net Card Spend ($)": sum_all.net_merchant_spend, "Bank Direct Spends ($)": sum_all.total_bank_direct_spends, "Total Bank Deposits ($)": sum_all.total_bank_deposits, "Card Payments ($)": sum_all.total_card_payments, "Fees ($)": sum_all.total_fees_interest},
+                {"Year": "2026", "Period": "Year 2026 (YTD)", "Gross Spend ($)": sum_2026.gross_merchant_spend, "Returns / Refunds ($)": -sum_2026.total_returns, "Net Card Spend ($)": sum_2026.net_merchant_spend, "Bank Direct Spends ($)": sum_2026.total_bank_direct_spends, "Total Bank Deposits ($)": sum_2026.total_bank_deposits, "Card Payments ($)": sum_2026.total_card_payments, "Fees ($)": sum_2026.total_fees_interest},
+                {"Year": "2025", "Period": "Year 2025", "Gross Spend ($)": sum_2025.gross_merchant_spend, "Returns / Refunds ($)": -sum_2025.total_returns, "Net Card Spend ($)": sum_2025.net_merchant_spend, "Bank Direct Spends ($)": sum_2025.total_bank_direct_spends, "Total Bank Deposits ($)": sum_2025.total_bank_deposits, "Card Payments ($)": sum_2025.total_card_payments, "Fees ($)": sum_2025.total_fees_interest},
             ]
-            pd.DataFrame(kpi_rows).to_excel(writer, sheet_name="Executive Summary", index=False)
+            _with_year_col(pd.DataFrame(kpi_rows)).to_excel(writer, sheet_name="Executive Summary", index=False)
 
             # 2. Income vs Spend Tally (Monthly Waterfall)
-            pd.DataFrame(waterfall_rows).to_excel(writer, sheet_name="Income vs Spend Tally", index=False)
+            _with_year_col(pd.DataFrame(waterfall_rows)).to_excel(writer, sheet_name="Income vs Spend Tally", index=False)
 
-            # 3. Spend by Person & Joint
+            # 3. Spend by Person & Joint (Vertical layout: one row per Year / Month / Owner)
             df_outflows = df[df["Type"].isin(["merchant_spend", "direct_transfer_spend"])].copy()
             if not df_outflows.empty:
-                pvt_person = df_outflows.pivot_table(
-                    index=["Owner"],
-                    columns="Month",
-                    values="Amount ($)",
-                    aggfunc="sum",
-                    fill_value=0.0
-                ).reset_index()
-                person_m_cols = [c for c in pvt_person.columns if c != "Owner"]
-                pvt_person["Total All-Time Spend ($)"] = pvt_person[person_m_cols].sum(axis=1)
-                total_fam = pvt_person["Total All-Time Spend ($)"].sum()
-                pvt_person["Share of Family Spend (%)"] = (pvt_person["Total All-Time Spend ($)"] / total_fam * 100).round(1) if total_fam > 0 else 0.0
-                ordered_person_cols = ["Owner", "Total All-Time Spend ($)", "Share of Family Spend (%)"] + person_m_cols
-                pvt_person = pvt_person[ordered_person_cols].sort_values("Total All-Time Spend ($)", ascending=False)
-                pvt_person.to_excel(writer, sheet_name="Spend by Person & Joint", index=False)
+                vertical_person = (
+                    df_outflows.groupby(["Year", "Month", "Owner"], as_index=False)
+                    .agg(**{
+                        "Spend ($)": ("Amount ($)", "sum"),
+                        "Transaction Count": ("Amount ($)", "count"),
+                    })
+                )
+                monthly_totals = vertical_person.groupby("Month")["Spend ($)"].transform("sum")
+                vertical_person["Share of Monthly Spend (%)"] = (
+                    (vertical_person["Spend ($)"] / monthly_totals * 100).where(monthly_totals > 0, 0.0)
+                ).round(1)
+                vertical_person["Spend ($)"] = vertical_person["Spend ($)"].round(2)
+                vertical_person = vertical_person[
+                    ["Year", "Month", "Owner", "Spend ($)", "Share of Monthly Spend (%)", "Transaction Count"]
+                ].sort_values(["Month", "Spend ($)"], ascending=[False, False])
+                vertical_person.to_excel(writer, sheet_name="Spend by Person & Joint", index=False)
 
             # 4. Salaries & Payroll
-            pd.DataFrame(salary_rows).to_excel(writer, sheet_name="Salaries & Payroll", index=False)
+            _with_year_col(pd.DataFrame(salary_rows)).to_excel(writer, sheet_name="Salaries & Payroll", index=False)
 
             # 5. Rental - RTP
-            pd.DataFrame(rtp_data["rows"]).to_excel(writer, sheet_name="Rental - RTP", index=False)
+            _with_year_col(pd.DataFrame(rtp_data["rows"])).to_excel(writer, sheet_name="Rental - RTP", index=False)
 
             # 6. Rental - Austin
-            pd.DataFrame(austin_data["rows"]).to_excel(writer, sheet_name="Rental - Austin", index=False)
+            _with_year_col(pd.DataFrame(austin_data["rows"])).to_excel(writer, sheet_name="Rental - Austin", index=False)
 
             # 7. Primary Home (39337)
-            pd.DataFrame(home_39337_rows).to_excel(writer, sheet_name="Primary Home (39337)", index=False)
+            _with_year_col(pd.DataFrame(home_39337_rows)).to_excel(writer, sheet_name="Primary Home (39337)", index=False)
 
             # 8. Rental Schedule E Tax Pack
-            pd.DataFrame(schedule_e_rows).to_excel(writer, sheet_name="Rental Schedule E Tax Pack", index=False)
+            _with_year_col(pd.DataFrame(schedule_e_rows)).to_excel(writer, sheet_name="Rental Schedule E Tax Pack", index=False)
 
             # 9. Taxes & Compliance
-            pd.DataFrame(taxes_rows).to_excel(writer, sheet_name="Taxes & Compliance", index=False)
+            _with_year_col(pd.DataFrame(taxes_rows)).to_excel(writer, sheet_name="Taxes & Compliance", index=False)
 
             # 10. Kids & 529 Plans
-            pd.DataFrame(kids_rows).to_excel(writer, sheet_name="Kids & 529 Plans", index=False)
+            _with_year_col(pd.DataFrame(kids_rows)).to_excel(writer, sheet_name="Kids & 529 Plans", index=False)
 
             # 11. India Remittances
-            pd.DataFrame(india_rows).to_excel(writer, sheet_name="India Remittances", index=False)
+            _with_year_col(pd.DataFrame(india_rows)).to_excel(writer, sheet_name="India Remittances", index=False)
 
             # 12. Recurring Bills & Subscriptions
-            pd.DataFrame(recurring_bills_rows).to_excel(writer, sheet_name="Recurring Bills & Subs", index=False)
+            _with_year_col(pd.DataFrame(recurring_bills_rows)).to_excel(writer, sheet_name="Recurring Bills & Subs", index=False)
 
             # 13. Payment Reconciliation
             recon_rows = []
@@ -626,7 +660,7 @@ class TallyEngine:
                     "Card Description": r.card_description or "—",
                     "Bank Description": r.bank_description or "—"
                 })
-            pd.DataFrame(recon_rows).to_excel(writer, sheet_name="Payment Reconciliation", index=False)
+            _with_year_col(pd.DataFrame(recon_rows)).to_excel(writer, sheet_name="Payment Reconciliation", index=False)
 
             # 14. Bank Direct Spends
             bank_direct_rows = []
@@ -643,7 +677,7 @@ class TallyEngine:
                     "User Notes / Reason": u_note,
                     "Description": b.description
                 })
-            pd.DataFrame(bank_direct_rows).to_excel(writer, sheet_name="Bank Direct Spends", index=False)
+            _with_year_col(pd.DataFrame(bank_direct_rows)).to_excel(writer, sheet_name="Bank Direct Spends", index=False)
 
             # 15. Monthly by Card Provider
             months = sorted(list({t.date[:7] for t in all_transactions}))
@@ -652,6 +686,7 @@ class TallyEngine:
                 m_txs = [t for t in all_transactions if t.date.startswith(m)]
                 m_sum = TallyEngine.generate_summary(m_txs, period_label=m)
                 row = {
+                    "Year": m[:4],
                     "Month": m,
                     "Total Transactions": m_sum.total_transactions,
                 }
@@ -662,31 +697,59 @@ class TallyEngine:
                 row["Net Merchant Spend ($)"] = m_sum.net_merchant_spend
                 row["Card Payoff Payments ($)"] = m_sum.total_card_payments
                 monthly_provider_rows.append(row)
-            pd.DataFrame(monthly_provider_rows).to_excel(writer, sheet_name="Monthly by Card Provider", index=False)
+            _with_year_col(pd.DataFrame(monthly_provider_rows)).to_excel(writer, sheet_name="Monthly by Card Provider", index=False)
 
-            # 16. Monthly by Category
+            # 16. Monthly by Category (filterable by Year)
             df_spend = df[df["Type"] == "merchant_spend"].copy()
             if not df_spend.empty:
+                df_spend["CalMonth"] = df_spend["Month"].str[5:7]
+                month_name_map = {
+                    "01": "Jan", "02": "Feb", "03": "Mar", "04": "Apr",
+                    "05": "May", "06": "Jun", "07": "Jul", "08": "Aug",
+                    "09": "Sep", "10": "Oct", "11": "Nov", "12": "Dec",
+                }
                 pvt_category = df_spend.pivot_table(
-                    index="Category",
-                    columns="Month",
+                    index=["Year", "Category"],
+                    columns="CalMonth",
                     values="Amount ($)",
                     aggfunc="sum",
                     fill_value=0.0
                 ).reset_index()
-                cat_m_cols = [c for c in pvt_category.columns if c != "Category"]
-                pvt_category["Total All-Time Spend ($)"] = pvt_category[cat_m_cols].sum(axis=1)
-                ordered_cat_cols = ["Category", "Total All-Time Spend ($)"] + cat_m_cols
-                pvt_category = pvt_category[ordered_cat_cols].sort_values("Total All-Time Spend ($)", ascending=False)
+                cat_m_cols = sorted([c for c in pvt_category.columns if c not in ("Year", "Category")])
+                pvt_category["Total Year Spend ($)"] = pvt_category[cat_m_cols].sum(axis=1).round(2)
+                ordered_cat_cols = ["Year", "Category", "Total Year Spend ($)"] + cat_m_cols
+                pvt_category = pvt_category[ordered_cat_cols].sort_values(
+                    ["Year", "Total Year Spend ($)"], ascending=[False, False]
+                )
+                pvt_category = pvt_category.rename(columns=month_name_map)
                 pvt_category.to_excel(writer, sheet_name="Monthly by Category", index=False)
             else:
-                pd.DataFrame(columns=["Category", "Total All-Time Spend ($)"]).to_excel(writer, sheet_name="Monthly by Category", index=False)
+                pd.DataFrame(columns=["Year", "Category", "Total Year Spend ($)"]).to_excel(writer, sheet_name="Monthly by Category", index=False)
 
             # 17. All Transactions (Master searchable ledger)
-            df_all_txs = df.sort_values("Date", ascending=False).copy()
+            df_all_txs = _with_year_col(df.sort_values("Date", ascending=False).copy())
             df_all_txs.to_excel(writer, sheet_name="All Transactions", index=False)
 
-            # 18. Statement-wise Debits & Credits (Monthly physical reconciliation ledger)
+            # 18. Account Statement Recency (Last Loaded Month for each account)
+            recency_rows = PortfolioEngine.get_account_statement_recency(all_transactions)
+            if recency_rows:
+                df_recency = pd.DataFrame([{
+                    "Account / Card": r["Account / Card"],
+                    "Owner": r["Owner"],
+                    "Institution": r["Institution"],
+                    "Account Number": r["Account Number"],
+                    "Last Loaded Month": r["Last Loaded Month"],
+                    "Last Loaded Period": r["Last Loaded Period"],
+                    "Latest Transaction Date": r["Latest Transaction Date"],
+                    "Last Statement File": r["Last Statement File"],
+                    "Total Months Covered": r["Total Months Covered"],
+                    "History Coverage Span": r["History Span"],
+                    "Total Transactions": r["Total Transactions"],
+                    "Status": r["Status"]
+                } for r in recency_rows])
+                _with_year_col(df_recency).to_excel(writer, sheet_name="Account Statement Recency", index=False)
+
+            # 19. Statement-wise Debits & Credits (Monthly physical reconciliation ledger)
             recon_rows = PortfolioEngine.get_statement_wise_reconciliation_ledger(all_transactions)
             if recon_rows:
                 df_recon = pd.DataFrame([{
@@ -701,9 +764,9 @@ class TallyEngine:
                     "Net Statement Change ($)": r["Net Statement Change ($)"],
                     "Validation Status": r["Validation Status"]
                 } for r in recon_rows])
-                df_recon.to_excel(writer, sheet_name="Statement Debits & Credits", index=False)
+                _with_year_col(df_recon).to_excel(writer, sheet_name="Statement Debits & Credits", index=False)
 
-            # 19. Statement Audits & Checksums
+            # 20. Statement Audits & Checksums
             from app.storage import Storage
             audits_list = Storage().get_statement_audits()
             if audits_list:
@@ -722,16 +785,16 @@ class TallyEngine:
                     "Audit Checksum": a["checksum"],
                     "Processed At": a["processed_at"]
                 } for a in audits_list])
-                df_audits.to_excel(writer, sheet_name="Statement Audits & Checksums", index=False)
+                _with_year_col(df_audits).to_excel(writer, sheet_name="Statement Audits & Checksums", index=False)
 
-        # Apply Green Color Coding to "Payment Reconciliation", "Income vs Spend Tally", "Salaries & Payroll", and "Statement Debits & Credits" sheets
+        # Apply Green Color Coding to "Payment Reconciliation", "Income vs Spend Tally", "Salaries & Payroll", "Account Statement Recency", and "Statement Debits & Credits" sheets
         wb = openpyxl.load_workbook(output_file)
         green_fill = PatternFill(start_color="D4EDDA", end_color="D4EDDA", fill_type="solid")
         green_font = Font(color="155724", bold=True)
         border_side = Side(style="thin", color="C3E6CB")
         green_border = Border(top=border_side, bottom=border_side, left=border_side, right=border_side)
 
-        for sheet_name in ["Payment Reconciliation", "Income vs Spend Tally", "Salaries & Payroll", "Statement Debits & Credits", "Statement Audits & Checksums"]:
+        for sheet_name in ["Payment Reconciliation", "Income vs Spend Tally", "Salaries & Payroll", "Account Statement Recency", "Statement Debits & Credits", "Statement Audits & Checksums"]:
             if sheet_name in wb.sheetnames:
                 ws = wb[sheet_name]
                 for row in ws.iter_rows(min_row=2, max_row=ws.max_row, min_col=1, max_col=ws.max_column):

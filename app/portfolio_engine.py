@@ -2,6 +2,7 @@
 
 import re
 from collections import defaultdict
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 import pandas as pd
 
@@ -616,3 +617,93 @@ class PortfolioEngine:
                 "tx_list": val["txs"]
             })
         return rows
+
+    @staticmethod
+    def get_account_statement_recency(transactions: List[Transaction]) -> List[Dict[str, Any]]:
+        """Identifies which month statement was last loaded for each household account.
+        Provides latest month, latest transaction date, last statement file, and date span.
+        """
+        friendly_names = {
+            ("Person 1 (Naga)", "Chase Bank", "0150"): "Naga Chase Checking (...0150)",
+            ("Person 2 (Swathi)", "Chase Bank", "9500"): "Swathi Chase Checking (...9500)",
+            ("Person 2 (Swathi)", "Chase Bank", "7618"): "Swathi Chase Savings (...7618)",
+            ("Person 2 (Swathi)", "Chase Bank", "6695"): "Tanishka Chase Savings (...6695)",
+            ("Person 2 (Swathi)", "Chase Bank", "6703"): "Sriyan Chase Savings (...6703)",
+            ("Person 1 (Naga)", "Bank of America", "8053"): "Naga BofA Checking (...8053)",
+            ("Person 1 (Naga)", "DCU", "checking"): "Naga DCU Free Checking",
+            ("Person 1 (Naga)", "DCU", "savings"): "Naga DCU Primary Savings",
+            ("Person 1 (Naga)", "Citi Card", "card"): "Naga Citi Double Cash Card",
+            ("Person 1 (Naga)", "American Express", "card"): "Naga Amex Card",
+            ("Person 2 (Swathi)", "Discover", "card"): "Swathi Discover Credit Card",
+            ("Joint (Both)", "Wells Fargo Bank", "1253"): "Joint Wells Fargo PMA Checking (...1253)",
+            ("Joint (Both)", "Wells Fargo Bank", "wellsfargobank_checking"): "Joint Wells Fargo PMA Checking (...1253)",
+            ("Joint (Both)", "Wells Fargo Credit", "card"): "Joint Wells Fargo Credit Card",
+        }
+
+        acct_map = {}
+        for t in transactions:
+            inst = t.institution.value
+            owner = t.owner
+            acct = t.account_id
+            src = t.details.get("source_file", "") if t.details else ""
+            acct_num = t.details.get("account_number", "") if t.details else ""
+            if not acct_num:
+                m = re.search(r"(\d{4})", acct)
+                acct_num = m.group(1) if m else acct.replace("acc_", "")
+
+            date_val = t.date or ""
+            month_val = date_val[:7] if len(date_val) >= 7 else "Unknown"
+
+            key = (owner, inst, acct_num)
+            if key not in acct_map:
+                acct_map[key] = {
+                    "owner": owner,
+                    "institution": inst,
+                    "account_num": acct_num,
+                    "account_name": friendly_names.get(key, f"{owner} {inst} ({acct_num})"),
+                    "tx_count": 0,
+                    "earliest_date": date_val,
+                    "latest_date": date_val,
+                    "latest_month": month_val,
+                    "latest_file": src,
+                    "all_months": set()
+                }
+
+            rec = acct_map[key]
+            rec["tx_count"] += 1
+            if month_val != "Unknown":
+                rec["all_months"].add(month_val)
+            if date_val > rec["latest_date"]:
+                rec["latest_date"] = date_val
+                rec["latest_month"] = month_val
+                rec["latest_file"] = src
+            if date_val < rec["earliest_date"]:
+                rec["earliest_date"] = date_val
+
+        results = []
+        for key, data in sorted(acct_map.items(), key=lambda x: (x[0][0], x[0][1], x[0][2])):
+            months_sorted = sorted(list(data["all_months"]))
+            months_count = len(months_sorted)
+            span_str = f"{months_sorted[0]} → {months_sorted[-1]} ({months_count} mos)" if months_sorted else "N/A"
+
+            try:
+                m_dt = datetime.strptime(data["latest_month"], "%Y-%m")
+                m_label = m_dt.strftime("%B %Y")
+            except Exception:
+                m_label = data["latest_month"]
+
+            results.append({
+                "Account / Card": data["account_name"],
+                "Owner": data["owner"],
+                "Institution": data["institution"],
+                "Account Number": data["account_num"],
+                "Last Loaded Month": data["latest_month"],
+                "Last Loaded Period": m_label,
+                "Latest Transaction Date": data["latest_date"],
+                "Last Statement File": data["latest_file"],
+                "Total Months Covered": months_count,
+                "History Span": span_str,
+                "Total Transactions": data["tx_count"],
+                "Status": f"🟢 Loaded through {m_label}"
+            })
+        return results

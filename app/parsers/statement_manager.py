@@ -11,15 +11,19 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.models import Account, CardInstitution, Transaction
 from app.ownership import OwnershipResolver
 from app.parsers.bofa_parser import BofAParser
+from app.parsers.bofa_pdf_parser import BofAPDFParser
 from app.parsers.chase_pdf_parser import ChasePDFParser
 from app.parsers.csv_parser import CSVStatementParser
+from app.parsers.dcu_csv_parser import DCUCSVParser
 from app.parsers.dcu_pdf_parser import DCUPDFParser
 from app.parsers.ofx_parser import OFXStatementParser
 from app.parsers.wf_bank_parser import WFBankParser
+from app.parsers.wf_credit_pdf_parser import WFCreditPDFParser
 from app.storage import Storage
 from app.tally_engine import TallyEngine
 
 STATEMENTS_DIR = Path(__file__).resolve().parent.parent.parent / "statements"
+EXPORTS_DIR = Path(__file__).resolve().parent.parent.parent / "exports"
 
 
 class StatementManager:
@@ -49,6 +53,33 @@ class StatementManager:
             year = "2026"
 
         return f"stmt_{inst_clean}_{acct_clean}_{year}_{month}"
+
+    @staticmethod
+    def archive_old_exports(exports_dir: Optional[Path] = None) -> List[str]:
+        """Moves existing export files from exports/ into exports/archive/<timestamp>/.
+        Skips directories, dotfiles, and temporary Office lock files (~$*).
+        """
+        target_dir = Path(exports_dir) if exports_dir else EXPORTS_DIR
+        if not target_dir.exists():
+            return []
+
+        candidates = [
+            f for f in target_dir.iterdir()
+            if f.is_file() and not f.name.startswith(".") and not f.name.startswith("~$")
+        ]
+        if not candidates:
+            return []
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        archive_subdir = target_dir / "archive" / timestamp
+        archive_subdir.mkdir(parents=True, exist_ok=True)
+
+        moved: List[str] = []
+        for f in sorted(candidates):
+            dest = archive_subdir / f.name
+            shutil.move(str(f), str(dest))
+            moved.append(str(dest))
+        return moved
 
     def ingest_directory(
         self,
@@ -216,7 +247,36 @@ class StatementManager:
 
                     normalized_txs.append(tx)
 
-                inserted, duplicates_skipped, updated = self.storage.save_transactions(normalized_txs)
+                # Cross-format duplicate guard: skip new tx_ids that match an existing
+                # transaction on (institution, date, abs(amount), sign) even if description formatting differs.
+                from collections import Counter
+                existing_inst_txs = self.storage.get_transactions(institution=inst)
+                existing_id_set = {et.id for et in existing_inst_txs}
+                batch_existing_ids = {tx.id for tx in normalized_txs if tx.id in existing_id_set}
+                sig_pool: Counter = Counter()
+                for et in existing_inst_txs:
+                    if et.id not in batch_existing_ids:
+                        e_raw = et.raw_amount if et.raw_amount is not None else et.amount
+                        e_sign = "+" if e_raw >= 0 else "-"
+                        sig_pool[(et.institution.value, et.date, round(abs(e_raw), 2), e_sign)] += 1
+
+                deduped_txs: List[Transaction] = []
+                cross_fmt_skipped = 0
+                for tx in normalized_txs:
+                    if tx.id in existing_id_set:
+                        deduped_txs.append(tx)
+                        continue
+                    t_raw = tx.raw_amount if tx.raw_amount is not None else tx.amount
+                    t_sign = "+" if t_raw >= 0 else "-"
+                    sig = (tx.institution.value, tx.date, round(abs(t_raw), 2), t_sign)
+                    if sig_pool[sig] > 0:
+                        sig_pool[sig] -= 1
+                        cross_fmt_skipped += 1
+                    else:
+                        deduped_txs.append(tx)
+
+                inserted, duplicates_skipped, updated = self.storage.save_transactions(deduped_txs)
+                duplicates_skipped += cross_fmt_skipped
                 file_inserted += inserted
                 file_skipped += duplicates_skipped
                 file_updated += updated
@@ -290,12 +350,18 @@ class StatementManager:
         if all_accounts_map:
             self.storage.save_accounts(list(all_accounts_map.values()))
 
+        # Archive old exports whenever new inbox statements are ingested
+        archived_exports: List[str] = []
+        if archive_processed and file_summaries and folder_path.resolve() == (STATEMENTS_DIR / "inbox").resolve():
+            archived_exports = self.archive_old_exports(EXPORTS_DIR)
+
         return {
             "success": True,
             "folder": str(folder_path),
             "files_processed": len(file_summaries),
             "files_previously_ingested": already_ingested_files_count,
             "files_archived": archived_count,
+            "exports_archived": archived_exports,
             "transactions_inserted": total_inserted,
             "duplicates_skipped": total_duplicates_skipped,
             "transactions_updated": total_updated,
@@ -326,6 +392,16 @@ class StatementManager:
                 txs = ChasePDFParser.parse(file_path)
                 return txs, CardInstitution.CHASE
 
+            # Check if Bank of America PDF
+            if BofAPDFParser.detect_bofa_pdf(file_path):
+                txs = BofAPDFParser.parse(file_path)
+                return txs, CardInstitution.BANK_OF_AMERICA
+
+            # Check if Wells Fargo Credit Card PDF
+            if WFCreditPDFParser.detect_wf_credit_pdf(file_path):
+                txs = WFCreditPDFParser.parse(file_path)
+                return txs, CardInstitution.WELLS_FARGO
+
             # DCU PDF parser
             txs = DCUPDFParser.parse(file_path)
             inst = forced_institution or CardInstitution.DCU
@@ -335,6 +411,12 @@ class StatementManager:
             inst = txs[0]["institution"] if txs else (forced_institution or CardInstitution.OTHER)
             return txs, inst
         elif ext == ".csv":
+            # Check if DCU Checking/Savings CSV export
+            is_dcu_csv, _ = DCUCSVParser.detect_dcu_csv(file_path)
+            if is_dcu_csv:
+                txs = DCUCSVParser.parse(file_path)
+                return txs, CardInstitution.DCU
+
             # Check if Wells Fargo Bank (checking/savings) CSV
             is_wf_bank, _ = WFBankParser.detect_wf_bank_csv(file_path)
             if is_wf_bank:
