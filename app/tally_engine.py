@@ -787,6 +787,66 @@ class TallyEngine:
                 } for a in audits_list])
                 _with_year_col(df_audits).to_excel(writer, sheet_name="Statement Audits & Checksums", index=False)
 
+            # 21+. Calendar-Year Transaction Register sheets (chronological, color-coded by month)
+            unmatched_payment_keys = set()
+            for r in recon_summary.records:
+                if r.reconciliation_status == ReconciliationStatus.UNMATCHED_CARD and r.card_date and r.card_amount is not None:
+                    unmatched_payment_keys.add((r.card_date, round(abs(r.card_amount), 2)))
+                elif r.reconciliation_status == ReconciliationStatus.UNMATCHED_BANK and r.bank_date and r.bank_amount is not None:
+                    unmatched_payment_keys.add((r.bank_date, round(abs(r.bank_amount), 2)))
+
+            short_account_map = {
+                "Bank of America": "BofA",
+                "Citi Card": "Citi",
+                "American Express": "Amex",
+                "Chase Bank": "Chase",
+                "Wells Fargo Credit": "Wells Fargo",
+                "Wells Fargo Bank": "Wells Fargo Bank",
+                "DCU": "DCU",
+                "Discover": "Discover",
+                "Other": "Other",
+            }
+
+            def _friendly_tx_type(t: Transaction) -> str:
+                cat_u = (t.category or "").upper()
+                desc_u = (t.description or "").upper()
+                if any(k in cat_u for k in ("INVEST", "529", "DIVIDEND")) or "SCHOLARSHARE" in desc_u:
+                    return "Investment"
+                if t.tx_type in (TransactionType.INCOME_DEPOSIT, TransactionType.RETURN):
+                    return "Income/Refund"
+                if t.tx_type in (TransactionType.CARD_PAYMENT, TransactionType.BANK_CARD_PAYOFF, TransactionType.INTERNAL_TRANSFER):
+                    return "CC Payment/Transfer"
+                if t.tx_type == TransactionType.FEE_INTEREST:
+                    return "Fee/Interest"
+                return "Expense"
+
+            years_present = sorted({t.date[:4] for t in all_transactions if t.date and len(t.date) >= 4 and t.date[:4].isdigit()}, reverse=True)
+            register_sheet_names = []
+            for yr in years_present:
+                yr_txs = sorted([t for t in all_transactions if t.date.startswith(yr)], key=lambda x: (x.date, x.institution.value, x.description))
+                reg_rows = []
+                for t in yr_txs:
+                    is_unmatched = (
+                        t.tx_type in (TransactionType.CARD_PAYMENT, TransactionType.BANK_CARD_PAYOFF)
+                        and (t.date, round(abs(t.amount), 2)) in unmatched_payment_keys
+                    )
+                    status_val = "Pending" if (is_unmatched or t.status != "posted" or t.category == "Uncategorized") else "Matched"
+                    reg_rows.append({
+                        "Year": yr,
+                        "Date": t.date,
+                        "Month": t.date[:7],
+                        "Account/Card": short_account_map.get(t.institution.value, t.institution.value),
+                        "Merchant / Description": t.merchant_name or t.description,
+                        "Category": t.category,
+                        "Transaction Type": _friendly_tx_type(t),
+                        "Amount": round(abs(t.amount), 2) if t.tx_type != TransactionType.RETURN else -round(abs(t.amount), 2),
+                        "Reconciled Status": status_val,
+                        "Notes": t.details.get("user_note", "") or t.description,
+                    })
+                s_name = f"Register {yr}"
+                pd.DataFrame(reg_rows).to_excel(writer, sheet_name=s_name, index=False)
+                register_sheet_names.append(s_name)
+
         # Apply Green Color Coding to "Payment Reconciliation", "Income vs Spend Tally", "Salaries & Payroll", "Account Statement Recency", and "Statement Debits & Credits" sheets
         wb = openpyxl.load_workbook(output_file)
         green_fill = PatternFill(start_color="D4EDDA", end_color="D4EDDA", fill_type="solid")
@@ -804,6 +864,113 @@ class TallyEngine:
                             cell.fill = green_fill
                             cell.font = green_font
                             cell.border = green_border
+
+        # Style Calendar-Year Register sheets (deep teal header, pastel color per month, status pills, dropdowns)
+        from openpyxl.worksheet.datavalidation import DataValidation
+
+        month_fills = {
+            "01": PatternFill(start_color="E8F4F8", end_color="E8F4F8", fill_type="solid"),  # Ice Blue
+            "02": PatternFill(start_color="F3EAF8", end_color="F3EAF8", fill_type="solid"),  # Soft Lavender
+            "03": PatternFill(start_color="E8F5E9", end_color="E8F5E9", fill_type="solid"),  # Mint Green
+            "04": PatternFill(start_color="FFF8E1", end_color="FFF8E1", fill_type="solid"),  # Soft Cream
+            "05": PatternFill(start_color="FCE4EC", end_color="FCE4EC", fill_type="solid"),  # Blush Pink
+            "06": PatternFill(start_color="E0F7FA", end_color="E0F7FA", fill_type="solid"),  # Pale Aqua
+            "07": PatternFill(start_color="FFF3E0", end_color="FFF3E0", fill_type="solid"),  # Soft Peach
+            "08": PatternFill(start_color="EDE7F6", end_color="EDE7F6", fill_type="solid"),  # Light Lilac
+            "09": PatternFill(start_color="F1F8E9", end_color="F1F8E9", fill_type="solid"),  # Pale Sage
+            "10": PatternFill(start_color="FBE9E7", end_color="FBE9E7", fill_type="solid"),  # Soft Coral
+            "11": PatternFill(start_color="E3F2FD", end_color="E3F2FD", fill_type="solid"),  # Sky Tint
+            "12": PatternFill(start_color="F5F5F5", end_color="F5F5F5", fill_type="solid"),  # Light Mist
+        }
+        header_fill = PatternFill(start_color="006B75", end_color="006B75", fill_type="solid")
+        header_font = Font(color="FFFFFF", bold=True, size=11)
+        matched_fill = PatternFill(start_color="57BB8A", end_color="57BB8A", fill_type="solid")
+        matched_font = Font(color="0B4F2C", bold=True)
+        pending_fill = PatternFill(start_color="FFD666", end_color="FFD666", fill_type="solid")
+        pending_font = Font(color="7A4F01", bold=True)
+        thin_gray = Side(style="thin", color="D9E2E6")
+        month_sep = Side(style="medium", color="006B75")
+
+        col_widths = {
+            "A": 8,   # Year
+            "B": 13,  # Date
+            "C": 10,  # Month
+            "D": 18,  # Account/Card
+            "E": 34,  # Merchant / Description
+            "F": 26,  # Category
+            "G": 20,  # Transaction Type
+            "H": 14,  # Amount
+            "I": 18,  # Reconciled Status
+            "J": 48,  # Notes
+        }
+
+        for s_name in register_sheet_names:
+            if s_name not in wb.sheetnames:
+                continue
+            ws = wb[s_name]
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = f"A1:J{ws.max_row}"
+            ws.row_dimensions[1].height = 26
+
+            for cell in ws[1]:
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = Alignment(vertical="center", horizontal="left")
+
+            for col_letter, width in col_widths.items():
+                ws.column_dimensions[col_letter].width = width
+
+            prev_month = None
+            for row_idx in range(2, ws.max_row + 1):
+                month_val = str(ws.cell(row=row_idx, column=3).value or "")
+                mm = month_val[5:7] if len(month_val) >= 7 else ""
+                row_fill = month_fills.get(mm)
+                is_new_month = (prev_month is not None and month_val != prev_month)
+                prev_month = month_val
+
+                top_border = month_sep if is_new_month else thin_gray
+                row_border = Border(top=top_border, bottom=thin_gray, left=thin_gray, right=thin_gray)
+
+                for col_idx in range(1, 11):
+                    cell = ws.cell(row=row_idx, column=col_idx)
+                    if row_fill:
+                        cell.fill = row_fill
+                    cell.border = row_border
+                    cell.alignment = Alignment(vertical="center")
+
+                # Amount formatting
+                amt_cell = ws.cell(row=row_idx, column=8)
+                amt_cell.number_format = "$#,##0.00;-$#,##0.00;$0.00"
+                amt_cell.alignment = Alignment(vertical="center", horizontal="right")
+
+                # Reconciled Status pill styling
+                st_cell = ws.cell(row=row_idx, column=9)
+                st_cell.alignment = Alignment(vertical="center", horizontal="center")
+                if str(st_cell.value) == "Matched":
+                    st_cell.fill = matched_fill
+                    st_cell.font = matched_font
+                elif str(st_cell.value) == "Pending":
+                    st_cell.fill = pending_fill
+                    st_cell.font = pending_font
+
+            if ws.max_row >= 2:
+                dv_acct = DataValidation(
+                    type="list",
+                    formula1='"BofA,Citi,Amex,Chase,Wells Fargo,Wells Fargo Bank,DCU,Discover,Other"',
+                    allow_blank=True,
+                )
+                dv_type = DataValidation(
+                    type="list",
+                    formula1='"Expense,Income/Refund,CC Payment/Transfer,Investment,Fee/Interest"',
+                    allow_blank=True,
+                )
+                dv_status = DataValidation(type="list", formula1='"Matched,Pending"', allow_blank=True)
+                ws.add_data_validation(dv_acct)
+                ws.add_data_validation(dv_type)
+                ws.add_data_validation(dv_status)
+                dv_acct.add(f"D2:D{ws.max_row}")
+                dv_type.add(f"G2:G{ws.max_row}")
+                dv_status.add(f"I2:I{ws.max_row}")
 
         wb.save(output_file)
         return output_file
